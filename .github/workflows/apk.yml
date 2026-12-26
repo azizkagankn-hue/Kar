@@ -1,0 +1,319 @@
+name: APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Dosyalar
+        run: |
+          mkdir -p src/main/java/k/kar
+          cat > build.gradle <<'EOF'
+          buildscript {
+            repositories { google(); mavenCentral() }
+            dependencies { classpath 'com.android.tools.build:gradle:8.5.2' }
+          }
+          apply plugin: 'com.android.application'
+          repositories { google(); mavenCentral() }
+          android {
+            namespace 'k.kar'
+            compileSdk 34
+            defaultConfig { applicationId 'k.kar'; minSdk 26; targetSdk 33; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <application android:label="Kar Köşesi" android:icon="@android:drawable/star_on" android:theme="@android:style/Theme.DeviceDefault">
+              <activity android:name=".Main" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".Main$Snow" android:exported="false"/>
+            </application>
+          </manifest>
+          EOF
+          cat > src/main/java/k/kar/Main.java <<'EOF'
+          package k.kar;
+          import android.app.*;
+          import android.content.*;
+          import android.graphics.*;
+          import android.hardware.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.view.*;
+          import android.widget.*;
+          import java.util.*;
+
+          public class Main extends Activity {
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              LinearLayout l = new LinearLayout(this);
+              l.setOrientation(LinearLayout.VERTICAL);
+              l.setPadding(48, 96, 48, 48);
+              CheckBox sweep = new CheckBox(this);
+              sweep.setText("Parmakla süpür (ekranın en altı dokunuşu alır)");
+              Button start = new Button(this);
+              start.setText("Karı başlat");
+              Button stop = new Button(this);
+              stop.setText("Durdur");
+              start.setOnClickListener(v -> {
+                if (!Settings.canDrawOverlays(this)) {
+                  Toast.makeText(this, "İzni aç, geri dön ve tekrar başlat", Toast.LENGTH_LONG).show();
+                  startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+                  return;
+                }
+                startForegroundService(new Intent(this, Snow.class).putExtra("sweep", sweep.isChecked()));
+              });
+              stop.setOnClickListener(v -> stopService(new Intent(this, Snow.class)));
+              l.addView(sweep);
+              l.addView(start);
+              l.addView(stop);
+              setContentView(l);
+              if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+            }
+
+            public static class Snow extends Service implements SensorEventListener {
+              WindowManager wm;
+              final List<View> views = new ArrayList<>();
+              Sky sky;
+              float d;
+              long last;
+
+              @Override public IBinder onBind(Intent i) { return null; }
+
+              @Override public int onStartCommand(Intent in, int flags, int id) {
+                if (in == null || "stop".equals(in.getAction())) { stopSelf(); return START_NOT_STICKY; }
+                clear();
+                getSystemService(NotificationManager.class).createNotificationChannel(
+                    new NotificationChannel("kar", "Kar", NotificationManager.IMPORTANCE_LOW));
+                PendingIntent off = PendingIntent.getService(this, 0, new Intent(this, Snow.class).setAction("stop"), PendingIntent.FLAG_IMMUTABLE);
+                startForeground(1, new Notification.Builder(this, "kar").setSmallIcon(android.R.drawable.star_on)
+                    .setContentTitle("Kar yağıyor").setContentText("Durdurmak için dokun").setContentIntent(off).build());
+                if (!Settings.canDrawOverlays(this)) { stopSelf(); return START_NOT_STICKY; }
+                wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                d = getResources().getDisplayMetrics().density;
+                sky = new Sky(this);
+                WindowManager.LayoutParams full = params(-1, -1, true);
+                full.alpha = 0.8f; // Android 12+: daha opak pencere alttaki dokunuşları engeller
+                add(sky, full);
+                if (in.getBooleanExtra("sweep", false)) {
+                  View strip = new View(this);
+                  strip.setOnTouchListener((v, e) -> { sky.sweep(e.getRawX()); return true; });
+                  add(strip, params(-1, (int) (40 * d), false));
+                }
+                int width = getResources().getDisplayMetrics().widthPixels;
+                for (int i = 0; i < 4; i++) {
+                  Item item = new Item(this, i);
+                  item.lp = params((int) (70 * d), (int) (110 * d), false);
+                  item.lp.gravity = Gravity.BOTTOM | Gravity.LEFT;
+                  item.lp.x = (int) (width * (0.03f + i * 0.25f));
+                  item.lp.y = (int) (20 * d);
+                  add(item, item.lp);
+                }
+                SensorManager sm = (SensorManager) getSystemService(SENSOR_SERVICE);
+                Sensor a = sm.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION);
+                if (a != null) sm.registerListener(this, a, SensorManager.SENSOR_DELAY_UI);
+                return START_NOT_STICKY;
+              }
+
+              WindowManager.LayoutParams params(int w, int h, boolean pass) {
+                int f = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+                if (pass) f |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+                WindowManager.LayoutParams p = new WindowManager.LayoutParams(w, h,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, f, PixelFormat.TRANSLUCENT);
+                p.gravity = Gravity.BOTTOM;
+                return p;
+              }
+
+              void add(View v, WindowManager.LayoutParams p) { wm.addView(v, p); views.add(v); }
+
+              void clear() {
+                if (wm == null) return;
+                for (View v : views) wm.removeView(v);
+                views.clear();
+                ((SensorManager) getSystemService(SENSOR_SERVICE)).unregisterListener(this);
+              }
+
+              @Override public void onDestroy() { clear(); super.onDestroy(); }
+
+              @Override public void onSensorChanged(SensorEvent e) {
+                float[] a = e.values;
+                long now = System.currentTimeMillis();
+                if (a[0] * a[0] + a[1] * a[1] + a[2] * a[2] > 196 && now - last > 900) { last = now; sky.shake(); }
+              }
+
+              @Override public void onAccuracyChanged(Sensor s, int a) {}
+
+              class Sky extends View {
+                final float[] x = new float[160], y = new float[160], h = new float[80];
+                final Random r = new Random();
+                final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                float cab;
+
+                Sky(Context c) { super(c); p.setColor(Color.WHITE); }
+
+                @Override protected void onSizeChanged(int w, int ht, int ow, int oh) {
+                  for (int i = 0; i < x.length; i++) { x[i] = r.nextFloat() * w; y[i] = r.nextFloat() * ht; }
+                }
+
+                @Override protected void onDraw(Canvas c) {
+                  int W = getWidth(), H = getHeight();
+                  float bin = W / 80f;
+                  for (int i = 0; i < x.length; i++) {
+                    y[i] += (1.2f + i % 5 * 0.4f) * d;
+                    x[i] += (float) Math.sin(y[i] / (30 * d) + i) * 0.5f * d;
+                    int k = Math.max(0, Math.min(79, (int) (x[i] / bin)));
+                    if (y[i] >= H - h[k]) {
+                      for (int j = Math.max(0, k - 2); j <= Math.min(79, k + 2); j++)
+                        h[j] = Math.min(36 * d, h[j] + d * (1.5f - Math.abs(j - k) * 0.4f));
+                      x[i] = r.nextFloat() * W;
+                      y[i] = 0;
+                    }
+                    c.drawCircle(x[i], y[i], (1 + i % 3) * d, p);
+                  }
+                  Path path = new Path();
+                  path.moveTo(0, H);
+                  for (int k = 0; k < 80; k++) path.lineTo((k + 0.5f) * bin, H - h[k]);
+                  path.lineTo(W, H);
+                  c.drawPath(path, p);
+                  cab = (cab + 2 * d) % (W + 60 * d);
+                  float cx = cab - 30 * d, cy = H * 0.08f;
+                  p.setStrokeWidth(2 * d);
+                  p.setColor(0xff555060);
+                  c.drawLine(0, cy, W, cy, p);
+                  c.drawLine(cx, cy, cx, cy + 14 * d, p);
+                  p.setColor(0xffc9353f);
+                  c.drawRect(cx - 20 * d, cy + 14 * d, cx + 20 * d, cy + 42 * d, p);
+                  p.setColor(0xffffe9a8);
+                  c.drawRect(cx - 14 * d, cy + 20 * d, cx + 14 * d, cy + 30 * d, p);
+                  p.setColor(Color.WHITE);
+                  c.drawRect(cx - 22 * d, cy + 11 * d, cx + 22 * d, cy + 15 * d, p);
+                  postInvalidateDelayed(33);
+                }
+
+                void sweep(float at) {
+                  for (int k = 0; k < 80; k++)
+                    if (Math.abs((k + 0.5f) * getWidth() / 80f - at) < 30 * d) h[k] *= 0.4f;
+                }
+
+                void shake() { for (int k = 0; k < 80; k++) h[k] *= 0.15f; }
+              }
+
+              class Item extends View {
+                final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                final int kind;
+                int style, startX;
+                float downX;
+                boolean moved;
+                WindowManager.LayoutParams lp;
+
+                Item(Context c, int k) { super(c); kind = k; style = k; }
+
+                void dot(Canvas c, float x, float y, float r, int col) { p.setColor(col); c.drawCircle(x, y, r, p); }
+                void box(Canvas c, float l, float t, float r, float b, int col) { p.setColor(col); c.drawRect(l, t, r, b, p); }
+                void tri(Canvas c, int col, float a, float b, float x, float y, float e, float f) {
+                  Path path = new Path();
+                  path.moveTo(a, b); path.lineTo(x, y); path.lineTo(e, f); path.close();
+                  p.setColor(col);
+                  c.drawPath(path, p);
+                }
+
+                @Override protected void onDraw(Canvas c) {
+                  c.scale(d, d);
+                  p.setStrokeWidth(2.5f);
+                  if (kind == 3) {
+                    box(c, 31, 92, 39, 108, 0xff7a5133);
+                    for (int i = 0; i < 3; i++) tri(c, 0xff23824a, 5 + i * 5, 95 - i * 24, 35, 50 - i * 21, 65 - i * 5, 95 - i * 24);
+                    int[] at = {20, 88, 45, 84, 30, 68, 48, 64, 28, 46, 42, 40, 35, 26};
+                    int[] col = {0xffff4d4d, 0xffffd23f, 0xff4db8ff};
+                    for (int i = 0; i < at.length; i += 2) dot(c, at[i], at[i + 1], 3, col[i / 2 % 3]);
+                    dot(c, 35, 9, 5, 0xffffd23f);
+                    return;
+                  }
+                  int[] sc = {0xffd5303e, 0xff39499c, 0xff9c3b2a, 0xff2e9e5b, 0xff2f7de1, 0xfff2a900};
+                  p.setColor(0xff6b4a35);
+                  c.drawLine(20, 58, 4, 44, p);
+                  c.drawLine(50, 58, 66, 50, p);
+                  float[] body = {88, 21, 59, 16, 33, 13};
+                  for (int i = 0; i < 6; i += 2) {
+                    dot(c, 35, body[i], body[i + 1] + 1.5f, 0xffc9d1ea);
+                    dot(c, 35, body[i], body[i + 1], Color.WHITE);
+                  }
+                  box(c, 23, 43, 47, 49, sc[style]);
+                  box(c, 39, 47, 46, 63, sc[style]);
+                  if (style == 1) {
+                    box(c, 27, 30, 33, 32, Color.BLACK);
+                    box(c, 37, 30, 43, 32, Color.BLACK);
+                    p.setTextSize(14); p.setColor(Color.WHITE); c.drawText("Z", 54, 16, p);
+                  } else {
+                    dot(c, 30, 30, 2, Color.BLACK);
+                    dot(c, 40, 30, 2, Color.BLACK);
+                  }
+                  tri(c, 0xfff28c28, 35, 32, 52, 36, 35, 38);
+                  if (style == 0) {
+                    box(c, 26, 3, 44, 21, 0xff24222c);
+                    box(c, 20, 20, 50, 24, 0xff24222c);
+                    box(c, 26, 15, 44, 19, 0xffd5303e);
+                  }
+                  if (style == 1) { tri(c, 0xff39499c, 22, 24, 40, 3, 48, 24); dot(c, 41, 5, 4, 0xffffd85e); }
+                  if (style == 2) {
+                    tri(c, 0xff4a2c1d, 25, 42, 35, 38, 45, 42);
+                    box(c, 56, 40, 66, 54, 0xffd9822b);
+                    box(c, 56, 38, 66, 41, Color.WHITE);
+                  }
+                  if (style == 3) {
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(1.5f);
+                    p.setColor(Color.BLACK);
+                    c.drawCircle(30, 30, 4.5f, p);
+                    c.drawCircle(40, 30, 4.5f, p);
+                    p.setStyle(Paint.Style.FILL);
+                    box(c, 17, 57, 53, 76, 0xff9aa0ad);
+                    box(c, 13, 76, 57, 79, 0xff777d8a);
+                    p.setTextSize(11); p.setColor(Color.WHITE); c.drawText("</>", 27, 70, p);
+                  }
+                  if (style == 4) {
+                    p.setColor(sc[4]);
+                    c.drawArc(23, 12, 47, 34, 180, 180, true, p);
+                    box(c, 22, 21, 48, 25, 0xffeeeeee);
+                    dot(c, 35, 11, 4, Color.WHITE);
+                  }
+                  if (style == 5) {
+                    box(c, 18, 20, 52, 24, 0xffe8c35a);
+                    box(c, 25, 10, 45, 21, 0xfff1d477);
+                    box(c, 25, 17, 45, 20, 0xffc0392b);
+                  }
+                }
+
+                @Override public boolean onTouchEvent(MotionEvent e) {
+                  int act = e.getAction();
+                  if (act == MotionEvent.ACTION_DOWN) { downX = e.getRawX(); startX = lp.x; moved = false; }
+                  if (act == MotionEvent.ACTION_MOVE) {
+                    float dx = e.getRawX() - downX;
+                    if (Math.abs(dx) > 8 * d) moved = true;
+                    if (moved) { lp.x = startX + (int) dx; wm.updateViewLayout(this, lp); }
+                  }
+                  if (act == MotionEvent.ACTION_UP && !moved && kind < 3) { style = (style + 1) % 6; invalidate(); }
+                  return true;
+                }
+              }
+            }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KarKosesi
+          path: build/outputs/apk/debug/*.apk
